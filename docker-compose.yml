@@ -1,9 +1,21 @@
-version: '3.8'
 services:
-  planning-poker:
-    build: .
+  planning-poker-dev:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - .:/app
     ports:
       - "3001:3000"
+    command: sh -c "npm install && npm run dev"
+    env_file:
+      - .env.local
+    environment:
+      - PORT=3000
+
+  planning-poker-nginx:
+    build: .
+    ports:
+      - "8001:80"
     env_file:
       - .env.local
     restart: always

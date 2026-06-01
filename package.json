@@ -10,8 +10,7 @@
   },
   "dependencies": {
     "next": "16.2.6",
-    "pusher": "^5.2.0",
-    "pusher-js": "^8.4.0-rc2",
+    "pubnub": "^11.0.1",
     "react": "19.2.4",
     "react-dom": "19.2.4"
   },
