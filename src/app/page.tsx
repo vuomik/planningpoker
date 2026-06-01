@@ -15,7 +15,7 @@ export default function Home() {
     if (typeof window !== 'undefined') {
       localStorage.setItem(`host_${sessionId}`, 'true');
     }
-    router.push(`/session/${sessionId}`);
+    router.push(`/session?id=${sessionId}`);
   };
 
   return (

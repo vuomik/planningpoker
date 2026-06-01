@@ -1,17 +1,17 @@
 'use client';
 
-import { use, useEffect, useState, useRef } from 'react';
-import { useRouter } from 'next/navigation';
-import Pusher from 'pusher-js';
+import { useEffect, useState, useRef, Suspense } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { getPubNubClient } from '@/lib/pubnub';
 
 type Player = { name: string; vote: string | null; lastSeen?: number };
 type SessionState = { players: Record<string, Player>; isRevealed: boolean };
 
 const FIBONACCI = ['0', '1', '2', '3', '5', '8', '13', '21', '34', '55', '89', '?', '☕'];
 
-export default function SessionPage({ params }: { params: Promise<{ id: string }> }) {
-  const resolvedParams = use(params);
-  const sessionId = resolvedParams.id;
+function SessionContent() {
+  const searchParams = useSearchParams();
+  const sessionId = searchParams.get('id');
   const router = useRouter();
 
   const [name, setName] = useState('');
@@ -23,12 +23,15 @@ export default function SessionPage({ params }: { params: Promise<{ id: string }
   const isHostRef = useRef(isHost);
   const stateRef = useRef(state);
   const nameRef = useRef(name);
+  const pubnubRef = useRef<any>(null);
 
   useEffect(() => { isHostRef.current = isHost; }, [isHost]);
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { nameRef.current = name; }, [name]);
 
   useEffect(() => {
+    if (!sessionId) return;
+
     const hostFlag = localStorage.getItem(`host_${sessionId}`);
     if (hostFlag) {
       setIsHost(true);
@@ -55,50 +58,113 @@ export default function SessionPage({ params }: { params: Promise<{ id: string }
   }, [sessionId]);
 
   useEffect(() => {
-    if (!hasJoined) return;
+    if (!hasJoined || !sessionId) return;
 
-    const pusher = new Pusher(process.env.NEXT_PUBLIC_PUSHER_KEY!, {
-      cluster: process.env.NEXT_PUBLIC_PUSHER_CLUSTER!
-    });
+    const pubnub = getPubNubClient();
+    pubnubRef.current = pubnub;
+    const channelName = `session-${sessionId}`;
 
-    const channel = pusher.subscribe(`session-${sessionId}`);
-
-    channel.bind('poker-event', (data: any) => {
-      if (isHostRef.current) {
-        handleEventAsHost(data);
-      } else {
-        if (data.action === 'sync') {
-          setState(data.state);
-          if (nameRef.current && data.state.players[nameRef.current]) {
-            setMyVote(data.state.players[nameRef.current].vote);
+    const listener = {
+      message: (event: any) => {
+        const data = event.message;
+        if (isHostRef.current) {
+          handleEventAsHost(data);
+        } else {
+          if (data.action === 'sync') {
+            setState(data.state);
+            if (nameRef.current && data.state.players[nameRef.current]) {
+              setMyVote(data.state.players[nameRef.current].vote);
+            }
           }
         }
       }
-    });
+    };
 
-    // Start Ping interval
+    pubnub.addListener(listener);
+    pubnub.subscribe({ channels: [channelName] });
+
+    // Start Ping interval to announce presence
     const pingInterval = setInterval(() => {
-      fetch(`/api/session/${sessionId}/action`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'ping', name: nameRef.current })
-      });
+      publishAction({ action: 'ping', name: nameRef.current });
     }, 10000);
+
+    // Immediately notify others when the window/tab is closed
+    const handleBeforeUnload = () => {
+      if (nameRef.current) {
+        pubnub.publish({
+          channel: channelName,
+          message: { action: 'leave', name: nameRef.current }
+        });
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
       clearInterval(pingInterval);
-      channel.unbind_all();
-      pusher.unsubscribe(`session-${sessionId}`);
-      pusher.disconnect();
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+
+      if (nameRef.current) {
+        pubnub.publish({
+          channel: channelName,
+          message: { action: 'leave', name: nameRef.current }
+        });
+      }
+
+      pubnub.removeListener(listener);
+      pubnub.unsubscribe({ channels: [channelName] });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasJoined, sessionId]);
 
+  // Host-side cleanup interval for inactive players (heartbeat check)
+  useEffect(() => {
+    if (!isHost || !sessionId) return;
+
+    const cleanupInterval = setInterval(() => {
+      const now = Date.now();
+      const newState = { 
+        ...stateRef.current, 
+        players: { ...stateRef.current.players } 
+      };
+      let shouldSync = false;
+
+      for (const [pName, p] of Object.entries(newState.players)) {
+        // Skip checking ourselves
+        if (pName === nameRef.current) continue;
+
+        // If player has not pinged for 20 seconds, prune them
+        if (p.lastSeen && now - p.lastSeen > 20000) {
+          delete newState.players[pName];
+          shouldSync = true;
+        }
+      }
+
+      if (shouldSync) {
+        setState(newState);
+        syncState(newState);
+      }
+    }, 5000);
+
+    return () => clearInterval(cleanupInterval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isHost, sessionId]);
+
+  const publishAction = async (body: any) => {
+    if (!sessionId || !pubnubRef.current) return;
+    try {
+      await pubnubRef.current.publish({
+        channel: `session-${sessionId}`,
+        message: body
+      });
+    } catch (err) {
+      console.error("Failed to publish to PubNub", err);
+    }
+  };
+
   const syncState = async (stateToSync: SessionState) => {
     localStorage.setItem(`state_${sessionId}`, JSON.stringify(stateToSync));
-    await fetch(`/api/session/${sessionId}/action`, {
-      method: 'POST',
-      body: JSON.stringify({ action: 'sync', state: stateToSync })
-    });
+    await publishAction({ action: 'sync', state: stateToSync });
   };
 
   const handleEventAsHost = (data: any) => {
@@ -156,36 +222,24 @@ export default function SessionPage({ params }: { params: Promise<{ id: string }
 
     // If host is joining for the first time, immediately sync state to get started
     if (isHostRef.current) {
-        // give it a tiny delay to allow pusher subscription to setup, then we join ourselves.
+        // give it a tiny delay to allow pubnub subscription to setup, then we join ourselves.
         setTimeout(async () => {
-             await fetch(`/api/session/${sessionId}/action`, {
-              method: 'POST',
-              body: JSON.stringify({ action: 'join', name: playerName })
-            });
+             await publishAction({ action: 'join', name: playerName });
         }, 500);
     } else {
-        await fetch(`/api/session/${sessionId}/action`, {
-          method: 'POST',
-          body: JSON.stringify({ action: 'join', name: playerName })
-        });
+        await publishAction({ action: 'join', name: playerName });
     }
   };
 
   const leaveSession = async (playerName: string) => {
-    await fetch(`/api/session/${sessionId}/action`, {
-      method: 'POST',
-      body: JSON.stringify({ action: 'leave', name: playerName })
-    });
+    await publishAction({ action: 'leave', name: playerName });
   };
 
   const submitVote = async (value: string) => {
     const newVote = myVote === value ? null : value; // toggle vote
     // Optimistic UI update (will be corrected by sync if needed)
     setMyVote(newVote);
-    await fetch(`/api/session/${sessionId}/action`, {
-      method: 'POST',
-      body: JSON.stringify({ action: 'vote', name: nameRef.current, vote: newVote })
-    });
+    await publishAction({ action: 'vote', name: nameRef.current, vote: newVote });
   };
 
   const flipCards = async () => {
@@ -202,6 +256,20 @@ export default function SessionPage({ params }: { params: Promise<{ id: string }
     setState(newState);
     syncState(newState);
   };
+
+  if (!sessionId) {
+    return (
+      <main style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <div className="glass-panel animate-fade-in" style={{ padding: '40px', textAlign: 'center', maxWidth: '400px', width: '90%' }}>
+          <h2 style={{ marginBottom: '16px' }}>Invalid Session</h2>
+          <p style={{ color: 'rgba(255,255,255,0.7)', marginBottom: '24px' }}>No session ID was specified in the URL query string.</p>
+          <button className="btn-primary" onClick={() => router.push('/')} style={{ width: '100%' }}>
+            Go Home
+          </button>
+        </div>
+      </main>
+    );
+  }
 
   if (!hasJoined) {
     return (
@@ -312,5 +380,19 @@ export default function SessionPage({ params }: { params: Promise<{ id: string }
         </div>
       </div>
     </main>
+  );
+}
+
+export default function SessionPage() {
+  return (
+    <Suspense fallback={
+      <main style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <div className="glass-panel" style={{ padding: '40px', textAlign: 'center' }}>
+          <h2>Loading Session...</h2>
+        </div>
+      </main>
+    }>
+      <SessionContent />
+    </Suspense>
   );
 }
